@@ -186,6 +186,27 @@ describe('SearchEngine index vacuum', () => {
     expect(await searchPaths(engine, 'gamma')).toEqual(paths.slice(30).sort())
   })
 
+  it('vacuums after the last of two back-to-back adds', async () => {
+    const documents = new Map<string, IndexedDocument>()
+    const clean = Array.from({ length: 10 }, (_, i) => `new-${i}.md`)
+    const edited = Array.from({ length: 50 }, (_, i) => `note-${i}.md`)
+    for (const path of edited) documents.set(path, makeDocument(path, 'delta'))
+    const engine = makeEngine(documents)
+    await engine.addFromPaths(edited)
+
+    for (const path of clean) documents.set(path, makeDocument(path, 'delta'))
+    for (const path of edited)
+      documents.set(path, makeDocument(path, 'epsilon'))
+    // The first add dirties nothing; only the second re-indexes (and discards)
+    const first = engine.addFromPaths(clean)
+    const second = engine.addFromPaths(edited)
+    await Promise.all([first, second])
+    await settle()
+
+    expect(internals(engine).dirtCount).toBe(0)
+    expect(await searchPaths(engine, 'epsilon')).toEqual([...edited].sort())
+  })
+
   it('clears a jammed vacuum and recovers from a failed one', async () => {
     const documents = new Map<string, IndexedDocument>()
     const paths = Array.from({ length: 50 }, (_, i) => `note-${i}.md`)

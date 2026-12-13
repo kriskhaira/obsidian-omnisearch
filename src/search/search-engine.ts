@@ -219,6 +219,8 @@ export class SearchEngine {
   public addFromPaths(paths: string[]): Promise<void> {
     if (!paths.length) return Promise.resolve()
     const run = this.enqueue(() => this.addFromPathsNow(paths))
+    // A vacuum already queued sits before this add: queue a fresh one after it
+    this.pendingVacuum = null
     void this.vacuumIfDirty()
     return run
   }
