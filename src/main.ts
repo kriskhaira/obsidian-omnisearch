@@ -280,6 +280,8 @@ export default class OmnisearchPlugin extends Plugin {
       indexingStep.set(IndexingStepType.LoadingCache)
       await searchEngine.loadCache()
     }
+    // A cache saved with dead entries is re-saved clean even if no file changed
+    const cacheNeedsVacuum = isCacheEnabled() && searchEngine.needsVacuum()
 
     const diff = searchEngine.getDocumentsToReindex(
       files.map(f => ({ path: f.path, mtime: f.stat.mtime }))
@@ -310,7 +312,7 @@ export default class OmnisearchPlugin extends Plugin {
     await searchEngine.addFromPaths(diff.toAdd.map(o => o.path))
 
     if (
-      (diff.toRemove.length || diff.toAdd.length) &&
+      (diff.toRemove.length || diff.toAdd.length || cacheNeedsVacuum) &&
       isCacheEnabled() &&
       !this.skipCacheWrite
     ) {
@@ -327,8 +329,10 @@ export default class OmnisearchPlugin extends Plugin {
       // Sweep out the re-indexed notes' old entries first, or the cache keeps them
       await searchEngine.vacuumIfDirty()
 
-      // Write the cache
-      await this.database.writeMinisearchCache()
+      // Write the cache; serialized inside the queue, so no add lands mid-snapshot
+      await searchEngine.runExclusive(() =>
+        this.database.writeMinisearchCache()
+      )
       await this.embedsRepository.writeToCache()
 
       if (guard) {

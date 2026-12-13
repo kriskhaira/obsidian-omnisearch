@@ -141,7 +141,7 @@ describe('SearchEngine index vacuum', () => {
       )
     }
     await engine.addFromPaths(edited)
-    await settle()
+    await engine.vacuumIfDirty()
 
     expect(rejections).toEqual([])
     const minisearch = internals(engine)
@@ -172,6 +172,20 @@ describe('SearchEngine index vacuum', () => {
     expect(internals(engine).dirtCount).toBe(0)
   })
 
+  it('vacuums after notes are deleted, with no add to trigger it', async () => {
+    const documents = new Map<string, IndexedDocument>()
+    const paths = Array.from({ length: 50 }, (_, i) => `note-${i}.md`)
+    for (const path of paths) documents.set(path, makeDocument(path, 'gamma'))
+    const engine = makeEngine(documents)
+    await engine.addFromPaths(paths)
+
+    engine.removeFromPaths(paths.slice(0, 30))
+    await settle()
+
+    expect(internals(engine).dirtCount).toBe(0)
+    expect(await searchPaths(engine, 'gamma')).toEqual(paths.slice(30).sort())
+  })
+
   it('clears a jammed vacuum and recovers from a failed one', async () => {
     const documents = new Map<string, IndexedDocument>()
     const paths = Array.from({ length: 50 }, (_, i) => `note-${i}.md`)
@@ -179,6 +193,7 @@ describe('SearchEngine index vacuum', () => {
       documents.set(path, makeDocument(path, 'alpha beta'))
     const engine = makeEngine(documents)
     await engine.addFromPaths(paths)
+    await engine.vacuumIfDirty() // drain the queue before staging the jam
     engine.removeFromPaths(paths.slice(0, 30))
     const minisearch = internals(engine)
 

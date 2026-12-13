@@ -102,8 +102,13 @@ export class SearchEngine {
     const loaded = await this.preload
     this.preload = null
     if (loaded) {
-      this.minisearch = loaded.minisearch
-      this.indexedDocuments = new Map(loaded.paths.map(o => [o.path, o.mtime]))
+      // Swap inside the queue, so no add or vacuum straddles the two instances
+      await this.enqueue(async () => {
+        this.minisearch = loaded.minisearch
+        this.indexedDocuments = new Map(
+          loaded.paths.map(o => [o.path, o.mtime])
+        )
+      })
       return true
     }
     console.debug('Omnisearch - No cache found')
@@ -145,6 +150,10 @@ export class SearchEngine {
    * and the entries of every re-indexed note pile up until Obsidian restarts (41 %
    * of a 1.18M-term index after 8 days), and the cache saves them too. So
    * autoVacuum is off, and vacuumIfDirty() runs here, never beside an add.
+   *
+   * Not covered: a search that meets a discarded document's entry deletes it on the
+   * spot (MiniSearch's lazy cleanup), which can still break a running vacuum. That
+   * vacuum fails, is cleared, and the next add or delete starts a new one.
    */
   private indexQueue: Promise<void> = Promise.resolve()
 
@@ -158,18 +167,35 @@ export class SearchEngine {
   }
 
   /**
+   * Run a task that must not overlap an index write, e.g. serializing the index
+   */
+  public runExclusive<T>(task: () => Promise<T>): Promise<T> {
+    return this.enqueue(task)
+  }
+
+  /**
+   * True once enough discarded documents have piled up to be worth a vacuum
+   */
+  public needsVacuum(): boolean {
+    return (
+      this.minisearch.dirtCount >= VACUUM_MIN_DIRT_COUNT &&
+      this.minisearch.dirtFactor >= VACUUM_MIN_DIRT_FACTOR
+    )
+  }
+
+  /** The vacuum waiting in the queue, so repeated calls share one */
+  private pendingVacuum: Promise<void> | null = null
+
+  /**
    * Sweep out the entries left by discarded documents, once enough have piled up.
    * Queued behind any running add; never rejects.
    */
   public vacuumIfDirty(): Promise<void> {
-    return this.enqueue(async () => {
+    if (this.pendingVacuum) return this.pendingVacuum
+    const run = this.enqueue(async () => {
+      this.pendingVacuum = null
+      if (!this.needsVacuum()) return
       const minisearch = this.minisearch
-      if (
-        minisearch.dirtCount < VACUUM_MIN_DIRT_COUNT ||
-        minisearch.dirtFactor < VACUUM_MIN_DIRT_FACTOR
-      ) {
-        return
-      }
       // A vacuum left jammed by a failure would make vacuum() wait on it forever
       if (minisearch.isVacuuming) clearVacuumState(minisearch)
       try {
@@ -182,6 +208,8 @@ export class SearchEngine {
         clearVacuumState(minisearch)
       }
     })
+    this.pendingVacuum = run
+    return run
   }
 
   /**
@@ -189,6 +217,7 @@ export class SearchEngine {
    * @param paths
    */
   public addFromPaths(paths: string[]): Promise<void> {
+    if (!paths.length) return Promise.resolve()
     const run = this.enqueue(() => this.addFromPathsNow(paths))
     void this.vacuumIfDirty()
     return run
@@ -208,7 +237,7 @@ export class SearchEngine {
     documents = sortBy(documents, d => (d.path.endsWith('.md') ? 0 : 1))
 
     // If a document is already added, discard it
-    this.removeFromPaths(
+    this.discardPaths(
       documents.filter(d => this.indexedDocuments.has(d.path)).map(d => d.path)
     )
 
@@ -221,7 +250,7 @@ export class SearchEngine {
 
       // Discard files that may have been already added (though it shouldn't happen)
       const alreadyAdded = docs.filter(doc => this.minisearch.has(doc.path))
-      this.removeFromPaths(alreadyAdded.map(o => o.path))
+      this.discardPaths(alreadyAdded.map(o => o.path))
 
       // Add docs to minisearch
       await this.minisearch.addAllAsync(docs)
@@ -234,16 +263,22 @@ export class SearchEngine {
         doc => !this.plugin.app.vault.getAbstractFileByPath(doc.path)
       )
       if (deleted.length) {
-        this.removeFromPaths(deleted.map(doc => doc.path))
+        this.discardPaths(deleted.map(doc => doc.path))
       }
     }
   }
 
   /**
-   * Discard a document from minisearch
+   * Discard a document from minisearch, then vacuum once enough have piled up.
+   * Discarding never changes the index tree, so it is safe beside a running vacuum
    * @param paths
    */
   public removeFromPaths(paths: string[]): void {
+    this.discardPaths(paths)
+    if (paths.length) void this.vacuumIfDirty()
+  }
+
+  private discardPaths(paths: string[]): void {
     paths.forEach(p => this.indexedDocuments.delete(p))
     // Make sure to not discard a file that we don't have
     const existing = paths.filter(p => this.minisearch.has(p))

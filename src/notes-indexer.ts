@@ -27,7 +27,10 @@ export class NotesIndexer {
   }
 
   public async refreshIndex(): Promise<void> {
+    // Take the queue now: an edit flagged while this refresh waits behind the index
+    // queue stays queued for the next refresh, instead of being cleared unindexed
     const queued = [...this.notesToReindex]
+    this.notesToReindex.clear()
 
     // A note can be deleted after being flagged for reindexing. Skip those,
     // and make sure their stale path is removed from the search index.
@@ -39,9 +42,10 @@ export class NotesIndexer {
       await this.plugin.documentsRepository.addDocument(file.path)
     }
 
+    // addFromPaths discards each note's old entry itself, just before adding the
+    // new one, so the note stays searchable while it waits behind a vacuum
     const existingPaths = existing.map(file => file.path)
     if (existingPaths.length) {
-      this.plugin.searchEngine.removeFromPaths(existingPaths)
       await this.plugin.searchEngine.addFromPaths(existingPaths)
     }
 
@@ -51,8 +55,6 @@ export class NotesIndexer {
     if (deletedPaths.length) {
       this.plugin.searchEngine.removeFromPaths(deletedPaths)
     }
-
-    this.notesToReindex.clear()
   }
 
   public isFileIndexable(path: string): boolean {
