@@ -20,6 +20,25 @@ import { sortBy } from 'es-toolkit/compat'
 import type OmnisearchPlugin from '../main'
 import { Tokenizer } from './tokenizer'
 
+// Same thresholds as MiniSearch's own autoVacuum defaults
+const VACUUM_MIN_DIRT_COUNT = 20
+const VACUUM_MIN_DIRT_FACTOR = 0.1
+// ~2,000 terms take ~10 ms, so each batch stays under a frame
+const VACUUM_OPTIONS = { batchSize: 2000, batchWait: 5 }
+
+/**
+ * MiniSearch keeps a failed vacuum as its current one, which blocks every later
+ * vacuum (minisearch#316). Clear it so the next vacuum can run.
+ */
+function clearVacuumState(minisearch: MiniSearch): void {
+  const state = minisearch as unknown as {
+    _currentVacuum: Promise<void> | null
+    _enqueuedVacuum: Promise<void> | null
+  }
+  state._currentVacuum = null
+  state._enqueuedVacuum = null
+}
+
 /**
  * Minisearch types `SearchResult.id` as `any`, but Omnisearch always uses note
  * paths (strings) as document ids. Narrow it so that it can be used without
@@ -117,10 +136,65 @@ export class SearchEngine {
   }
 
   /**
+   * Index writes (adds and vacuums) run one at a time, in call order.
+   *
+   * MiniSearch's automatic vacuum starts from inside discard() and walks the index
+   * in batches; a document added between two batches can break its tree iterator
+   * ("Cannot read properties of undefined (reading 'keys')", minisearch#316). The
+   * rejected vacuum then stays set as the current one, so no vacuum ever runs again
+   * and the entries of every re-indexed note pile up until Obsidian restarts (41 %
+   * of a 1.18M-term index after 8 days), and the cache saves them too. So
+   * autoVacuum is off, and vacuumIfDirty() runs here, never beside an add.
+   */
+  private indexQueue: Promise<void> = Promise.resolve()
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.indexQueue.then(task, task)
+    this.indexQueue = run.then(
+      () => undefined,
+      () => undefined
+    )
+    return run
+  }
+
+  /**
+   * Sweep out the entries left by discarded documents, once enough have piled up.
+   * Queued behind any running add; never rejects.
+   */
+  public vacuumIfDirty(): Promise<void> {
+    return this.enqueue(async () => {
+      const minisearch = this.minisearch
+      if (
+        minisearch.dirtCount < VACUUM_MIN_DIRT_COUNT ||
+        minisearch.dirtFactor < VACUUM_MIN_DIRT_FACTOR
+      ) {
+        return
+      }
+      // A vacuum left jammed by a failure would make vacuum() wait on it forever
+      if (minisearch.isVacuuming) clearVacuumState(minisearch)
+      try {
+        await minisearch.vacuum(VACUUM_OPTIONS)
+      } catch (e) {
+        console.error(
+          'Omnisearch - index vacuum failed, retrying after the next indexing',
+          e
+        )
+        clearVacuumState(minisearch)
+      }
+    })
+  }
+
+  /**
    * Add notes/PDFs/images to the search index
    * @param paths
    */
-  public async addFromPaths(paths: string[]): Promise<void> {
+  public addFromPaths(paths: string[]): Promise<void> {
+    const run = this.enqueue(() => this.addFromPathsNow(paths))
+    void this.vacuumIfDirty()
+    return run
+  }
+
+  private async addFromPathsNow(paths: string[]): Promise<void> {
     logVerbose('Adding files', paths)
     let documents = (
       await Promise.all(
@@ -617,6 +691,8 @@ export class SearchEngine {
           : term
         ).toLowerCase(),
       idField: 'path',
+      // vacuumIfDirty() runs it instead, never beside an add (minisearch#316)
+      autoVacuum: false,
       fields: [
         'basename',
         // Different from `path`, since `path` is the unique index and needs to include the filename

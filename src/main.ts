@@ -324,6 +324,9 @@ export default class OmnisearchPlugin extends Plugin {
         await saveSettings(this)
       }
 
+      // Sweep out the re-indexed notes' old entries first, or the cache keeps them
+      await searchEngine.vacuumIfDirty()
+
       // Write the cache
       await this.database.writeMinisearchCache()
       await this.embedsRepository.writeToCache()
