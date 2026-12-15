@@ -23,15 +23,19 @@ export class CacheSaver {
   private lastInput = 0
   private retryAt = 0
   private saving = false
+  private started = false
   private readonly stopped = new AbortController()
 
   constructor(private plugin: OmnisearchPlugin) {}
 
   /**
+   * To be called once the index is complete. Until then nothing is saved: the app can lose
+   * focus while the cache still loads, and the few notes indexed by then would replace it
    * @param lastSave When the cache that was loaded had been saved
    */
   public start(lastSave: number): void {
     if (this.stopped.signal.aborted) return
+    this.started = true
     this.lastSave = lastSave
     const noteInput = (): void => {
       this.lastInput = Date.now()
@@ -67,7 +71,8 @@ export class CacheSaver {
    * Save the cache now; never rejects
    */
   public async save(): Promise<void> {
-    if (this.saving || this.stopped.signal.aborted || !isCacheEnabled()) return
+    if (!this.started || this.saving || this.stopped.signal.aborted) return
+    if (!isCacheEnabled()) return
     this.saving = true
     try {
       const { notesIndexer, searchEngine, database } = this.plugin
@@ -85,6 +90,7 @@ export class CacheSaver {
           throw e
         }
       })
+      if (this.stopped.signal.aborted) return
       await this.plugin.embedsRepository.writeToCache()
       this.lastSave = Date.now()
     } catch (e) {

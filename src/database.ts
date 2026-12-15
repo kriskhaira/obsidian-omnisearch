@@ -96,6 +96,8 @@ export class Database extends Dexie {
         this.minisearch,
         this.indexChunks,
         async () => {
+          // deleteCache() may have run while this transaction waited for its turn
+          if (signal.aborted) throw new Error('Cache saving was stopped')
           await this.minisearch.clear()
           await this.minisearch.add({ date, paths, data, chunks })
           await this.indexChunks.where('id').noneOf(chunks).delete()
@@ -130,9 +132,10 @@ export class Database extends Dexie {
   }
 
   public async deleteCache(): Promise<void> {
-    await this.minisearch.clear()
-    await this.indexChunks.clear()
-    await this.embeds.clear()
+    const tables = [this.minisearch, this.indexChunks, this.embeds]
+    await this.transaction('rw', tables, () =>
+      Promise.all(tables.map(table => table.clear()))
+    )
   }
 
   /**

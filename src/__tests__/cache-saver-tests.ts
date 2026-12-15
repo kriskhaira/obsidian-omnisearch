@@ -95,6 +95,20 @@ describe('CacheSaver', () => {
     expect(writeSearchCache).toHaveBeenCalledOnce()
   })
 
+  // The app can lose focus while the cache still loads. Saving then would replace the
+  // cache of the whole vault with the one note that was edited meanwhile
+  it('saves nothing before the index is complete', async () => {
+    const { saver, change, writeSearchCache } = setup()
+    change(300)
+    await saver.saveIfDue()
+    await saver.save()
+    expect(writeSearchCache).not.toHaveBeenCalled()
+
+    saver.start(Date.now())
+    await saver.saveIfDue()
+    expect(writeSearchCache).toHaveBeenCalledOnce()
+  })
+
   it('checks every minute by itself', async () => {
     const { saver, change, writeSearchCache } = setup()
     saver.start(Date.now())

@@ -130,7 +130,7 @@ export class SearchEngine {
       this.minisearch = minisearch
       this.indexedDocuments = new Map(cache.paths.map(o => [o.path, o.mtime]))
     })
-    return { savedAt: Date.parse(cache.date), outdated }
+    return { savedAt: Date.parse(cache.date) || 0, outdated }
   }
 
   private readCachedIndex(
