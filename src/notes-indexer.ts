@@ -14,7 +14,12 @@ import {
 } from './tools/utils'
 
 export class NotesIndexer {
-  private notesToReindex = new Set<TAbstractFile>()
+  /**
+   * Paths, not files: Obsidian makes a new TFile when a note is deleted and created
+   * again, so a Set of files can hold one path twice. Indexing it twice throws, and
+   * every other note in the queue is left out of the search results.
+   */
+  private notesToReindex = new Set<string>()
 
   constructor(private plugin: OmnisearchPlugin) {}
 
@@ -23,7 +28,7 @@ export class NotesIndexer {
    * They're added to a list, and reindex is done the next time we open Omnisearch.
    */
   public flagNoteForReindex(note: TAbstractFile): void {
-    this.notesToReindex.add(note)
+    this.notesToReindex.add(note.path)
   }
 
   public async refreshIndex(): Promise<void> {
@@ -34,24 +39,21 @@ export class NotesIndexer {
 
     // A note can be deleted after being flagged for reindexing. Skip those,
     // and make sure their stale path is removed from the search index.
-    const existing = queued.filter(file =>
-      this.plugin.app.vault.getAbstractFileByPath(file.path)
+    const existingPaths = queued.filter(path =>
+      this.plugin.app.vault.getAbstractFileByPath(path)
     )
-    for (const file of existing) {
-      logVerbose('Updating file', file.path)
-      await this.plugin.documentsRepository.addDocument(file.path)
+    for (const path of existingPaths) {
+      logVerbose('Updating file', path)
+      await this.plugin.documentsRepository.addDocument(path)
     }
 
     // addFromPaths discards each note's old entry itself, just before adding the
     // new one, so the note stays searchable while it waits behind a vacuum
-    const existingPaths = existing.map(file => file.path)
     if (existingPaths.length) {
       await this.plugin.searchEngine.addFromPaths(existingPaths)
     }
 
-    const deletedPaths = queued
-      .filter(file => !existing.includes(file))
-      .map(file => file.path)
+    const deletedPaths = queued.filter(path => !existingPaths.includes(path))
     if (deletedPaths.length) {
       this.plugin.searchEngine.removeFromPaths(deletedPaths)
     }

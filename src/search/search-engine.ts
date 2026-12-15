@@ -229,7 +229,8 @@ export class SearchEngine {
     logVerbose('Adding files', paths)
     let documents = (
       await Promise.all(
-        paths.map(
+        // MiniSearch throws on a repeated ID, which loses the whole batch
+        [...new Set(paths)].map(
           async path => await this.plugin.documentsRepository.getDocument(path)
         )
       )
@@ -283,7 +284,7 @@ export class SearchEngine {
   private discardPaths(paths: string[]): void {
     paths.forEach(p => this.indexedDocuments.delete(p))
     // Make sure to not discard a file that we don't have
-    const existing = paths.filter(p => this.minisearch.has(p))
+    const existing = [...new Set(paths)].filter(p => this.minisearch.has(p))
     this.minisearch.discardAll(existing)
   }
 
