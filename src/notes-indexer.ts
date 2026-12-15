@@ -42,11 +42,14 @@ export class NotesIndexer {
     const queued = [...this.notesToReindex]
     this.notesToReindex.clear()
 
-    // A note can be deleted after being flagged for reindexing. Skip those,
-    // and make sure their stale path is removed from the search index.
-    const existingPaths = queued.filter(path =>
-      this.plugin.app.vault.getAbstractFileByPath(path)
-    )
+    // A note can be deleted after being flagged for reindexing: take it out of the
+    // search index. Before anything else, because a note that is created again while
+    // the others are being indexed must stay in
+    const exists = (path: string): boolean =>
+      !!this.plugin.app.vault.getAbstractFileByPath(path)
+    this.plugin.searchEngine.removeFromPaths(queued.filter(p => !exists(p)))
+
+    const existingPaths = queued.filter(exists)
     for (const path of existingPaths) {
       logVerbose('Updating file', path)
       await this.plugin.documentsRepository.addDocument(path)
@@ -54,14 +57,7 @@ export class NotesIndexer {
 
     // addFromPaths discards each note's old entry itself, just before adding the
     // new one, so the note stays searchable while it waits behind a vacuum
-    if (existingPaths.length) {
-      await this.plugin.searchEngine.addFromPaths(existingPaths)
-    }
-
-    const deletedPaths = queued.filter(path => !existingPaths.includes(path))
-    if (deletedPaths.length) {
-      this.plugin.searchEngine.removeFromPaths(deletedPaths)
-    }
+    await this.plugin.searchEngine.addFromPaths(existingPaths)
   }
 
   public isFileIndexable(path: string): boolean {

@@ -105,6 +105,26 @@ describe('NotesIndexer.refreshIndex', () => {
 
     expect(await search('rattan')).toEqual([])
   })
+
+  // Sync and some editors save a note by deleting it and creating it again
+  it('keeps a note that is created again during the refresh', async () => {
+    const vault = new Map<string, string>([
+      ['back.md', 'old'],
+      ['other.md', 'old'],
+    ])
+    const { engine, indexer, search } = setup(vault)
+    await engine.addFromPaths([...vault.keys()])
+    indexer.flagNoteForReindex(file('back.md'))
+    indexer.flagNoteForReindex(file('other.md'))
+
+    vault.delete('back.md')
+    const refresh = indexer.refreshIndex()
+    vault.set('back.md', 'rattan')
+    await engine.addFromPaths(['back.md'])
+    await refresh
+
+    expect(await search('rattan')).toEqual(['back.md'])
+  })
 })
 
 describe('SearchEngine.addFromPaths', () => {
