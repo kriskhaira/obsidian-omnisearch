@@ -161,8 +161,6 @@ export function getDefaultSettings(app: App): OmnisearchSettings {
     verboseLogging: false,
 
     DANGER_httpHost: null,
-    DANGER_forceSaveCache: false,
-    cacheWriteInProgress: false,
   }
 }
 

@@ -3,8 +3,8 @@ Despite our best efforts, we unfortunately can't totally prevent bugs and perfor
 **Omnisearch makes Obsidian sluggish/freeze at startup.**
 
 - While Omnisearch does its best to work smoothly in the background, bigger vaults and files can make Obsidian stutter during indexing.
-- If you have several thousands of files, Obsidian may freeze a few seconds at startup while its cache is loaded in memory.
-- To avoid boot loop crashes, Omnisearch will automatically disable its cache if there is an issue at startup.
+- If you have several thousands of files, the search is ready a few seconds after Obsidian itself: its cache is loaded in the background once your notes are shown.
+- The cache is saved in the background while nobody is using Obsidian: after 300 changed files, or after 4 hours if there are fewer.
 
 **Omnisearch crashes on Android/iOS.**
 

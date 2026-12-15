@@ -1,4 +1,4 @@
-import MiniSearch, { type AsPlainObject, type Options } from 'minisearch'
+import MiniSearch, { type Options } from 'minisearch'
 import {
   RecencyCutoff,
   type DocumentRef,
@@ -19,6 +19,13 @@ import type { Query } from './query'
 import { sortBy } from 'es-toolkit/compat'
 import type OmnisearchPlugin from '../main'
 import { Tokenizer } from './tokenizer'
+import type { SearchCache } from '../database'
+import {
+  readIndex,
+  writeIndexChunks,
+  writeIndexHeader,
+  type IndexChunk,
+} from './index-format'
 
 // Same thresholds as MiniSearch's own autoVacuum defaults
 const VACUUM_MIN_DIRT_COUNT = 20
@@ -37,6 +44,16 @@ function clearVacuumState(minisearch: MiniSearch): void {
   }
   state._currentVacuum = null
   state._enqueuedVacuum = null
+}
+
+/**
+ * A search that meets a discarded document's entry deletes it on the spot, which can
+ * break a vacuum or a save that is walking the index at that moment. Leave those entries
+ * to the vacuum, so that only the tasks of the index queue change the index tree.
+ */
+function leaveCleanupToVacuum(minisearch: MiniSearch): void {
+  const methods = minisearch as unknown as { removeTerm: () => void }
+  methods.removeTerm = () => undefined
 }
 
 /**
@@ -60,6 +77,8 @@ export class SearchEngine {
   private minisearch: MiniSearch
   /** Map<path, mtime> */
   private indexedDocuments: Map<string, number> = new Map()
+  /** Notes indexed or removed since the cache was last saved */
+  public readonly unsavedPaths = new Set<string>()
 
   // private previousResults: SearchResult[] = []
   // private previousQuery: Query | null = null
@@ -67,52 +86,64 @@ export class SearchEngine {
   constructor(protected plugin: OmnisearchPlugin) {
     this.tokenizer = new Tokenizer(plugin)
     this.minisearch = new MiniSearch(this.getOptions())
+    leaveCleanupToVacuum(this.minisearch)
   }
 
-  private preload: Promise<{
-    minisearch: MiniSearch<IndexedDocument>
-    paths: DocumentRef[]
-  } | null> | null = null
+  private preload: Promise<SearchCache | null> | null = null
 
   /**
-   * Read and deserialize the cache now, from onload, so it is ready by layoutReady:
-   * right after layout, other plugins (e.g. Dataview reading 33k cache entries) flood
-   * IndexedDB and the main thread, which turned a ~2 s load into 10+ s
+   * Read the cache now, from onload, so it is there by layoutReady: right after layout,
+   * other plugins (e.g. Dataview reading 33k cache entries) flood IndexedDB, which made
+   * this read 4-10 s slower. Only read it: rebuilding the index here would hold up the
+   * start of Obsidian, and loadCache() can do it once the notes are on the screen.
    */
   startPreload(): void {
     this.preload = (async () => {
       await this.plugin.embedsRepository.loadFromCache()
-      const cache = await this.plugin.database.getMinisearchCache()
-      if (!cache) return null
-      // Synchronous on purpose: loadJSAsync yields with setTimeout(0) every 1000 terms,
-      // and the clamped/throttled timers turned a ~1 s load into ~24 s on a 950k-term index
-      const minisearch =
-        typeof cache.data === 'string'
-          ? MiniSearch.loadJSON(cache.data, this.getOptions())
-          : MiniSearch.loadJS(cache.data, this.getOptions())
-      return { minisearch, paths: cache.paths }
+      return this.plugin.database.readSearchCache()
     })()
   }
 
   /**
-   * Return true if the cache is valid
+   * Rebuild the index from the cache, in short time slices
+   * @returns null if there is no usable cache
    */
-  async loadCache(): Promise<boolean> {
+  async loadCache(): Promise<{ savedAt: number; outdated: boolean } | null> {
     if (!this.preload) this.startPreload()
-    const loaded = await this.preload
+    const cache = await this.preload
     this.preload = null
-    if (loaded) {
-      // Swap inside the queue, so no add or vacuum straddles the two instances
-      await this.enqueue(async () => {
-        this.minisearch = loaded.minisearch
-        this.indexedDocuments = new Map(
-          loaded.paths.map(o => [o.path, o.mtime])
-        )
-      })
-      return true
+    if (!cache) {
+      console.debug('Omnisearch - No cache found')
+      return null
     }
-    console.debug('Omnisearch - No cache found')
-    return false
+    const outdated = !cache.chunks
+    let minisearch: MiniSearch<IndexedDocument>
+    try {
+      minisearch = await this.readCachedIndex(cache)
+    } catch (e) {
+      console.error('Omnisearch - The cache is damaged, indexing again', e)
+      return null
+    }
+    leaveCleanupToVacuum(minisearch)
+    // Swap inside the queue, so no add or vacuum straddles the two instances
+    await this.enqueue(async () => {
+      this.minisearch = minisearch
+      this.indexedDocuments = new Map(cache.paths.map(o => [o.path, o.mtime]))
+    })
+    return { savedAt: Date.parse(cache.date), outdated }
+  }
+
+  private readCachedIndex(
+    cache: SearchCache
+  ): Promise<MiniSearch<IndexedDocument>> {
+    const { data, chunks } = cache
+    const options = this.getOptions()
+    if (chunks) return readIndex(data as string, chunks, options)
+    // A cache from an older version, read once and then saved in the new format.
+    // Slow (~30 s on a large vault), but it hardly freezes the app
+    return typeof data === 'string'
+      ? MiniSearch.loadJSONAsync(data, options)
+      : MiniSearch.loadJSAsync(data, options)
   }
 
   /**
@@ -150,10 +181,6 @@ export class SearchEngine {
    * and the entries of every re-indexed note pile up until Obsidian restarts (41 %
    * of a 1.18M-term index after 8 days), and the cache saves them too. So
    * autoVacuum is off, and vacuumIfDirty() runs here, never beside an add.
-   *
-   * Not covered: a search that meets a discarded document's entry deletes it on the
-   * spot (MiniSearch's lazy cleanup), which can still break a running vacuum. That
-   * vacuum fails, is cleared, and the next add or delete starts a new one.
    */
   private indexQueue: Promise<void> = Promise.resolve()
 
@@ -249,7 +276,10 @@ export class SearchEngine {
     for (const docs of chunkedDocs) {
       logVerbose('Indexing into search engine', docs)
       // Update the list of indexed docs
-      docs.forEach(doc => this.indexedDocuments.set(doc.path, doc.mtime))
+      docs.forEach(doc => {
+        this.indexedDocuments.set(doc.path, doc.mtime)
+        this.unsavedPaths.add(doc.path)
+      })
 
       // Discard files that may have been already added (though it shouldn't happen)
       const alreadyAdded = docs.filter(doc => this.minisearch.has(doc.path))
@@ -285,6 +315,7 @@ export class SearchEngine {
     paths.forEach(p => this.indexedDocuments.delete(p))
     // Make sure to not discard a file that we don't have
     const existing = [...new Set(paths)].filter(p => this.minisearch.has(p))
+    existing.forEach(p => this.unsavedPaths.add(p))
     this.minisearch.discardAll(existing)
   }
 
@@ -693,10 +724,18 @@ export class SearchEngine {
   }
 
   /**
-   * For cache saving
+   * For cache saving: the terms. To be used inside runExclusive()
    */
-  public getSerializedMiniSearch(): AsPlainObject {
-    return this.minisearch.toJSON()
+  public getIndexChunks(): AsyncGenerator<IndexChunk> {
+    return writeIndexChunks(this.minisearch)
+  }
+
+  /**
+   * For cache saving: the rest of the index. To be read after the chunks, so that a note
+   * removed in the meantime is left out
+   */
+  public getIndexHeader(): string {
+    return writeIndexHeader(this.minisearch)
   }
 
   /**

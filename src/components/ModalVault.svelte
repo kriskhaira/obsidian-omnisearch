@@ -66,17 +66,16 @@
   $effect(() => {
     switch ($indexingStep) {
       case IndexingStepType.LoadingCache:
-        indexingStepDesc = 'Loading cache...'
+        indexingStepDesc =
+          'Loading the search index. Results will show when it is ready.'
         break
       case IndexingStepType.ReadingFiles:
-        indexingStepDesc = 'Reading files...'
+        // The cached index can be searched from here on
+        updateResultsDebounced()
+        indexingStepDesc = 'Looking for changed files...'
         break
       case IndexingStepType.IndexingFiles:
-        indexingStepDesc = 'Indexing files...'
-        break
-      case IndexingStepType.WritingCache:
-        updateResultsDebounced()
-        indexingStepDesc = 'Updating cache...'
+        indexingStepDesc = 'Indexing changed files...'
         break
       default:
         updateResultsDebounced()
@@ -348,7 +347,9 @@
     </LazyLoader>
   {/each}
   <div style="text-align: center;">
-    {#if !resultNotes.length && searchQuery && !searching}
+    {#if !resultNotes.length && $indexingStep !== IndexingStepType.Done}
+      <!-- Not "0 results": the index isn't complete yet -->
+    {:else if !resultNotes.length && searchQuery && !searching}
       We found 0 results for your search here.
       {#if plugin.settings.simpleSearch && searchQuery
           .split(SPACE_OR_PUNCTUATION)

@@ -18,7 +18,6 @@ import {
 } from './settings'
 import type { OmnisearchSettings } from './settings/utils'
 import { isCacheEnabled } from './settings/utils'
-import { saveSettings } from './settings/utils'
 import { isPluginDisabled } from './settings/utils'
 import {
   eventBus,
@@ -26,6 +25,7 @@ import {
   getCommunityPlugin,
   indexingStep,
   IndexingStepType,
+  type DocumentRef,
   type AIImageAnalyzerAPI,
   type ChsSegmenter,
   type TextExtractorApi,
@@ -39,6 +39,8 @@ import { NotesIndexer } from './notes-indexer'
 import { TextProcessor } from './tools/text-processing'
 import { EmbedsRepository } from './repositories/embeds-repository'
 import { SearchHistory } from './search/search-history'
+import { CacheSaver } from './cache-saver'
+import { TimeSlicer } from './tools/time-slicer'
 import type { OmnisearchServer } from './tools/api-server'
 
 export default class OmnisearchPlugin extends Plugin {
@@ -48,7 +50,7 @@ export default class OmnisearchPlugin extends Plugin {
   public readonly documentsRepository: DocumentsRepository
   public readonly embedsRepository = new EmbedsRepository(this)
   public readonly database = new Database(this)
-  private skipCacheWrite = false
+  public readonly cacheSaver = new CacheSaver(this)
 
   public readonly notesIndexer = new NotesIndexer(this)
   public readonly textProcessor = new TextProcessor(this)
@@ -65,17 +67,6 @@ export default class OmnisearchPlugin extends Plugin {
 
   async onload(): Promise<void> {
     this.settings = await loadSettings(this)
-    // The last cache write never finished (freeze, crash or quit): the cache itself is
-    // intact (writes are atomic), but skip writing it this session in case writing froze
-    if (this.settings.cacheWriteInProgress) {
-      this.skipCacheWrite = true
-      this.settings.cacheWriteInProgress = false
-      await saveSettings(this)
-      new Notice(
-        'Omnisearch - The last cache write was interrupted. The cache will not be updated this session.',
-        10_000
-      )
-    }
     this.addSettingTab(new SettingsTab(this))
 
     if (Platform.isDesktop) {
@@ -93,6 +84,8 @@ export default class OmnisearchPlugin extends Plugin {
 
     await cleanOldCacheFiles(this.app)
     await this.database.clearOldDatabases()
+    // Say so already: the search can be opened before the layout is ready
+    indexingStep.set(IndexingStepType.LoadingCache)
     if (isCacheEnabled()) {
       this.searchEngine.startPreload()
     }
@@ -182,7 +175,10 @@ export default class OmnisearchPlugin extends Plugin {
       )
 
       this.refreshIndexCallback = () => {
-        this.notesIndexer.refreshIndex().catch(e => console.error(e))
+        this.notesIndexer
+          .refreshIndex()
+          .then(() => this.cacheSaver.saveIfDue())
+          .catch(e => console.error(e))
       }
       addEventListener('blur', this.refreshIndexCallback)
 
@@ -220,6 +216,7 @@ export default class OmnisearchPlugin extends Plugin {
 
     // The cache is kept on unload: a plugin reload (every update) used to wipe it, and the
     // next start re-indexed the whole vault. Settings → Clear cache still removes it
+    this.cacheSaver.stop()
     this.apiHttpServer?.close()
   }
 
@@ -266,26 +263,25 @@ export default class OmnisearchPlugin extends Plugin {
   }
 
   private async populateIndex(): Promise<void> {
-    indexingStep.set(IndexingStepType.ReadingFiles)
-    const files = this.app.vault
-      .getFiles()
-      .filter(f => this.notesIndexer.isFileIndexable(f.path))
-    console.debug(`${files.length} files total`)
     console.debug(`Cache is ${isCacheEnabled() ? 'enabled' : 'disabled'}`)
-    // Map documents in the background
-    // Promise.all(files.map(f => cacheManager.addToLiveCache(f.path)))
-
     const searchEngine = this.searchEngine
-    if (isCacheEnabled()) {
-      indexingStep.set(IndexingStepType.LoadingCache)
-      await searchEngine.loadCache()
-    }
-    // A cache saved with dead entries is re-saved clean even if no file changed
-    const cacheNeedsVacuum = isCacheEnabled() && searchEngine.needsVacuum()
+    indexingStep.set(IndexingStepType.LoadingCache)
+    const cache = isCacheEnabled() ? await searchEngine.loadCache() : null
+    // A cache that is missing, in an old format or full of dead entries is saved at once
+    const saveNow = !cache || cache.outdated || searchEngine.needsVacuum()
 
-    const diff = searchEngine.getDocumentsToReindex(
-      files.map(f => ({ path: f.path, mtime: f.stat.mtime }))
-    )
+    // Listed after the cache is loaded, to include what changed in the meantime
+    indexingStep.set(IndexingStepType.ReadingFiles)
+    const files: DocumentRef[] = []
+    const slicer = new TimeSlicer()
+    for (const file of this.app.vault.getFiles()) {
+      if (slicer.expired) await slicer.pause()
+      if (this.notesIndexer.isFileIndexable(file.path)) {
+        files.push({ path: file.path, mtime: file.stat.mtime })
+      }
+    }
+    console.debug(`${files.length} files total`)
+    const diff = searchEngine.getDocumentsToReindex(files)
 
     if (isCacheEnabled()) {
       if (diff.toAdd.length) {
@@ -311,41 +307,14 @@ export default class OmnisearchPlugin extends Plugin {
     searchEngine.removeFromPaths(diff.toRemove.map(o => o.path))
     await searchEngine.addFromPaths(diff.toAdd.map(o => o.path))
 
-    if (
-      (diff.toRemove.length || diff.toAdd.length || cacheNeedsVacuum) &&
-      isCacheEnabled() &&
-      !this.skipCacheWrite
-    ) {
-      indexingStep.set(IndexingStepType.WritingCache)
-
-      // Flag the write instead of turning useCache off: a quit mid-write used to leave
-      // caching off for good, and every later start re-indexed the whole vault
-      const guard = !this.settings.DANGER_forceSaveCache
-      if (guard) {
-        this.settings.cacheWriteInProgress = true
-        await saveSettings(this)
-      }
-
-      // Sweep out the re-indexed notes' old entries first, or the cache keeps them
-      await searchEngine.vacuumIfDirty()
-
-      // Write the cache; serialized inside the queue, so no add lands mid-snapshot
-      await searchEngine.runExclusive(() =>
-        this.database.writeMinisearchCache()
-      )
-      await this.embedsRepository.writeToCache()
-
-      if (guard) {
-        this.settings.cacheWriteInProgress = false
-        await saveSettings(this)
-      }
-    }
-
     if (diff.toAdd.length >= 1000 && isCacheEnabled()) {
       new Notice(`Your files have been indexed.`)
     }
     indexingStep.set(IndexingStepType.Done)
     notifyOnIndexed()
+
+    this.cacheSaver.start(cache?.savedAt ?? 0)
+    if (saveNow) await this.cacheSaver.save()
   }
 }
 

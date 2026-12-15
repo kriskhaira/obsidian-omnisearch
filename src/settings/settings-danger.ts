@@ -58,21 +58,6 @@ export function injectSettingsDanger(
       })
     )
 
-  // Force save cache
-  new Setting(containerEl)
-    .setName('Force save the cache')
-    .setDesc(
-      htmlDescription(`Omnisearch has a security feature that automatically disables cache writing if it cannot fully perform the operation.<br>
-      Use this option to force the cache to be saved, even if it causes a crash.<br>
-      ⚠️ <span style="color: var(--text-accent)">Enabling this setting could lead to crash loops</span>`)
-    )
-    .addToggle(toggle =>
-      toggle.setValue(settings.DANGER_forceSaveCache).onChange(async v => {
-        settings.DANGER_forceSaveCache = v
-        await saveSettings(plugin)
-      })
-    )
-
   // Clear cache data
   if (isCacheEnabled()) {
     new Setting(containerEl)

@@ -24,7 +24,6 @@ export const enum IndexingStepType {
   LoadingCache,
   ReadingFiles,
   IndexingFiles,
-  WritingCache,
 }
 
 export const enum Action {

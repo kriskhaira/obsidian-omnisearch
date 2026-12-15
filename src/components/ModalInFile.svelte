@@ -4,6 +4,8 @@
     Action,
     eventBus,
     excerptAfter,
+    indexingStep,
+    IndexingStepType,
     type ResultNote,
     type SearchMatch,
   } from '../globals'
@@ -49,7 +51,8 @@
   })
 
   $: (async () => {
-    if (searchQuery) {
+    // Runs again at each indexing step, so the results show once the index is ready
+    if (searchQuery && $indexingStep !== IndexingStepType.LoadingCache) {
       query = new Query(searchQuery, {
         ignoreDiacritics: plugin.settings.ignoreDiacritics,
         ignoreArabicDiacritics: plugin.settings.ignoreArabicDiacritics,
@@ -181,7 +184,11 @@
     {/each}
   {:else}
     <div style="text-align: center;">
-      We found 0 results for your search here.
+      {#if $indexingStep === IndexingStepType.Done}
+        We found 0 results for your search here.
+      {:else}
+        ⏳ Loading the search index. Results will show when it is ready.
+      {/if}
     </div>
   {/if}
 </ModalContainer>

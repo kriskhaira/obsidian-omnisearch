@@ -31,6 +31,11 @@ export class NotesIndexer {
     this.notesToReindex.add(note.path)
   }
 
+  /** Number of changed notes that wait for the next refresh */
+  public get flaggedCount(): number {
+    return this.notesToReindex.size
+  }
+
   public async refreshIndex(): Promise<void> {
     // Take the queue now: an edit flagged while this refresh waits behind the index
     // queue stays queued for the next refresh, instead of being cleared unindexed
