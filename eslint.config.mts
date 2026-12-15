@@ -6,8 +6,8 @@ import obsidianmd from 'eslint-plugin-obsidianmd'
 
 export default defineConfig([
   {
-    // Generated artifacts are not linted
-    ignores: ['dist/**', 'coverage/**'],
+    // Generated artifacts and the benchmark are not linted
+    ignores: ['dist/**', 'coverage/**', 'bench/**'],
   },
   {
     files: ['**/*.{js,mjs,cjs,ts,mts,cts}'],
